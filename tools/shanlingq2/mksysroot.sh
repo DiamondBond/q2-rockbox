@@ -36,13 +36,14 @@ cp "$gnu/stubs-o32_hard.h" "$gnu/stubs-o32_hard_2008.h"
 unzip -p "$zip" 'Q2 Firmware V1.32/update.tar' | tar -xO recovery-update/rootfs.squashfs > "$tmp/rootfs"
 unsquashfs -q -n -d "$tmp/root" "$tmp/rootfs" lib usr/lib > /dev/null
 for l in lib/ld-linux-mipsn8.so.1 lib/libc.so.6 lib/libpthread.so.0 lib/libm.so.6 lib/libdl.so.2 lib/librt.so.1 \
-         lib/libgcc_s.so.1 usr/lib/libasound.so.2 usr/lib/libts-0.0.so.0 usr/lib/libhardware2.so; do
+         lib/libgcc_s.so.1 usr/lib/libasound.so.2 usr/lib/libdbus-1.so.3 usr/lib/libts-0.0.so.0 \
+         usr/lib/libhardware2.so; do
     cp -L "$tmp/root/$l" "$out/lib/"
 done
 # the names -l looks for; -lgcc is libgcc_s, as the Q2 has no static libgcc
 cd "$out/lib"
 for l in c:libc.so.6 m:libm.so.6 pthread:libpthread.so.0 dl:libdl.so.2 rt:librt.so.1 \
-         asound:libasound.so.2 gcc:libgcc_s.so.1; do
+         asound:libasound.so.2 dbus-1:libdbus-1.so.3 gcc:libgcc_s.so.1; do
     ln -sf "${l#*:}" "lib${l%%:*}.so"
 done
 echo "sysroot: $out"

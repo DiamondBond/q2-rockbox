@@ -59,6 +59,7 @@
 #include "kernel.h"
 #include "panic.h"
 #include "pcm-alsa.h"
+#include "shanlingq2_player.h"
 #include "sound.h"
 
 #define DAC_VOLUME   0xc0044d00 /* left << 8 | right, each 0..100 (0 dB) */
@@ -699,6 +700,7 @@ static void *bt_status_thread(void *arg)
         usleep(250000);
         bt_status_check(&sent);
         dev_volume_pass();
+        shanlingq2_player_pass(bt_output); /* the track and position too */
     }
     return NULL;
 }
