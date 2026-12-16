@@ -18,12 +18,12 @@
  * KIND, either express or implied.
  *
  ****************************************************************************/
-#include <string.h>
 #include "config.h"
 #include "appevents.h"
 #include "audio.h"
 #include "metadata.h"
 #include "misc.h"
+#include "pathfuncs.h"
 #include "shanlingq2_player.h"
 #include "nowplaying.h"
 
@@ -35,8 +35,10 @@ static void track_changed(unsigned short id, void *param)
         return;
     char buf[MAX_PATH];
     const char *title = id3->title;
-    if (!title && *id3->path) /* the file's name, as the WPS shows */
-        title = strip_extension(buf, sizeof buf, strrchr(id3->path, '/') + 1);
+    if ((!title || !*title) && *id3->path) { /* the file's name, as the WPS shows */
+        path_basename(id3->path, &title);
+        title = strip_extension(buf, sizeof buf, title);
+    }
     /* id3 is the playing entry (static storage); its elapsed is kept by the
      * position callback, so the player reads it there, one word, no lock */
     shanlingq2_player_track(title, id3->artist, id3->album, id3->length, id3->tracknum,

@@ -43,6 +43,8 @@ int audio_status(void) { return status; }
 struct msg {
     char member[32];
     int is_signal;
+    int type;
+    unsigned serial, reply_serial;
     char keys[40][24];
     int nkeys;
     char status[16], title[FIELD_MAX];
@@ -92,6 +94,9 @@ DBusMessage *dbus_message_new_method_call(const char *d, const char *p, const ch
 DBusMessage *dbus_message_new_signal(const char *p, const char *i, const char *m)
 { (void)p; (void)i; memset(&cur, 0, sizeof cur); cur.is_signal = 1; snprintf(cur.member, sizeof cur.member, "%s", m); return (DBusMessage *)&cur; }
 void dbus_message_unref(DBusMessage *m) { (void)m; }
+int dbus_message_get_type(DBusMessage *m) { return ((struct msg *)m)->type; }
+unsigned dbus_message_get_serial(DBusMessage *m) { return ((struct msg *)m)->serial; }
+unsigned dbus_message_get_reply_serial(DBusMessage *m) { return ((struct msg *)m)->reply_serial; }
 dbus_bool_t dbus_message_is_signal(DBusMessage *m, const char *i, const char *mem)
 { (void)i; struct msg *x = (struct msg *)m; return x->is_signal && !strcmp(x->member, mem); }
 dbus_bool_t dbus_message_is_method_call(DBusMessage *m, const char *i, const char *mem)
@@ -131,7 +136,7 @@ DBusMessage *dbus_connection_send_with_reply_and_block(DBusConnection *c, DBusMe
 {
     (void)c; (void)ms;
     assert(!strcmp(((struct msg *)m)->member, "RegisterPlayer"));
-    registers++;
+    ((struct msg *)m)->serial = ++registers;
     sent_log[nsent++] = *(struct msg *)m;
     if (register_result == 1)
         return m;
@@ -322,6 +327,25 @@ int main(void)
     shanlingq2_player_pass(true);
     shanlingq2_player_pass(true);
     assert(bus_closes == 5 && bus_opens == 5 && registers == 11);
+
+    /* 15. A late success needs no new registration or adapter signal.
+     * Another call's reply must not enable updates. */
+    bus_ok = 1;
+    register_result = 0;
+    shanlingq2_player_pass(true);
+    before = nsent;
+    unsigned serial = last()->serial;
+    shanlingq2_player_track("After timeout", "A", "B", 10000, 3, &elapsed);
+    struct msg reply = { .type = DBUS_MESSAGE_TYPE_METHOD_RETURN, .reply_serial = serial - 1 };
+    filter((DBusConnection *)&dummy, (DBusMessage *)&reply, NULL);
+    shanlingq2_player_pass(true);
+    assert(nsent == before);
+    reply.reply_serial = serial;
+    filter((DBusConnection *)&dummy, (DBusMessage *)&reply, NULL);
+    shanlingq2_player_pass(true);
+    assert(nsent == before + 1 && last()->is_signal && !strcmp(last()->title, "After timeout"));
+    shanlingq2_player_pass(true);
+    assert(nsent == before + 1);
 
     puts("test_nowplaying: ok");
     return 0;

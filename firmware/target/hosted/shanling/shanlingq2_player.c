@@ -75,6 +75,7 @@ typedef DBusHandlerResult (*DBusHandleMessageFunction)(DBusConnection *, DBusMes
 #define DBUS_TYPE_OBJECT_PATH 'o'
 #define DBUS_TYPE_STRING      's'
 #define DBUS_TYPE_VARIANT     'v'
+#define DBUS_MESSAGE_TYPE_METHOD_RETURN 2
 #define DBUS_SERVICE_DBUS          "org.freedesktop.DBus"
 #define DBUS_INTERFACE_DBUS        "org.freedesktop.DBus"
 #define DBUS_INTERFACE_PROPERTIES  "org.freedesktop.DBus.Properties"
@@ -97,6 +98,8 @@ dbus_bool_t dbus_validate_utf8(const char *, DBusError *);
 DBusMessage *dbus_message_new_method_call(const char *, const char *, const char *, const char *);
 DBusMessage *dbus_message_new_signal(const char *, const char *, const char *);
 void dbus_message_unref(DBusMessage *);
+int dbus_message_get_type(DBusMessage *);
+unsigned dbus_message_get_serial(DBusMessage *), dbus_message_get_reply_serial(DBusMessage *);
 dbus_bool_t dbus_message_is_signal(DBusMessage *, const char *, const char *);
 dbus_bool_t dbus_message_is_method_call(DBusMessage *, const char *, const char *);
 void dbus_message_set_auto_start(DBusMessage *, dbus_bool_t);
@@ -258,6 +261,7 @@ static void put_properties(DBusMessageIter *dict, const struct snap *s, bool tra
 static DBusConnection *conn;
 static bool registered;
 static bool refused; /* bluetoothd said no: again on its signals, or a new output */
+static unsigned late_serial; /* RegisterPlayer still outstanding after the timeout */
 static struct snap sent; /* what the headset has */
 static long sent_at;     /* when, for the position it counts on from there */
 
@@ -266,6 +270,7 @@ static long sent_at;     /* when, for the position it counts on from there */
  * bluetoothd, no adapter yet, or no answer in time */
 static int register_player(const struct snap *s)
 {
+    late_serial = 0;
     DBusMessage *m = dbus_message_new_method_call(BLUEZ, ADAPTER, MEDIA_IFACE, "RegisterPlayer");
     if (!m)
         return 0;
@@ -284,6 +289,8 @@ static int register_player(const struct snap *s)
     DBusError err;
     dbus_error_init(&err);
     DBusMessage *reply = dbus_connection_send_with_reply_and_block(conn, m, 2000, &err);
+    if (!reply && dbus_error_has_name(&err, "org.freedesktop.DBus.Error.NoReply"))
+        late_serial = dbus_message_get_serial(m);
     dbus_message_unref(m);
     if (reply) {
         dbus_message_unref(reply);
@@ -327,6 +334,14 @@ static DBusHandlerResult on_message(DBusConnection *c, DBusMessage *m, void *use
         dbus_message_is_method_call(m, PLAYER_IFACE, "Release")) {
         registered = false;
         refused = false;
+        late_serial = 0;
+    } else if (late_serial && dbus_message_get_type(m) == DBUS_MESSAGE_TYPE_METHOD_RETURN &&
+               dbus_message_get_reply_serial(m) == late_serial) {
+        /* A late success installed the snapshot sent with that call. The
+         * normal comparison below catches up any changes made meanwhile. */
+        late_serial = 0;
+        registered = true;
+        refused = false;
     } else if (dbus_message_is_signal(m, "org.freedesktop.DBus.ObjectManager", "InterfacesAdded"))
         refused = false;
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
@@ -338,6 +353,7 @@ static void bus_close(void)
     dbus_connection_unref(conn);
     conn = NULL;
     registered = false;
+    late_serial = 0;
     /* a refusal was this connection's: the next sees no signal to clear it */
     refused = false;
 }
@@ -389,21 +405,12 @@ void shanlingq2_player_pass(bool bt)
         if (refused)
             return;
         int r = register_player(&s);
-        if (!r) {
-            /* no bluetoothd, no adapter yet, or no answer in time.
-             * ponytail: a call bluetoothd answers after the 2 s lands with
-             * this snapshot and hears nothing more until one of its signals
-             * or the DAC; registration takes about 260 ms on the device */
-            refused = true;
-            return;
-        }
-        registered = true;
-        if (r == 2) {
-            sent.t.gen = s.t.gen - 1; /* it holds the earlier call's: next pass */
-            return;
-        }
+        registered = r != 0;
+        refused = !registered;
         sent = s;
         sent_at = now;
+        if (r == 2)
+            sent.t.gen--; /* it holds the earlier call's: refresh next pass */
         return;
     }
     bool track = s.t.gen != sent.t.gen;
