@@ -24,6 +24,7 @@ assert function("sink_dma_stop").endswith("#ifdef HAVE_SHANLINGQ2_CODEC\n    sha
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     (tmp / "config.h").write_text("")
+    (tmp / "shanlingq2_player.h").write_text("#include <stdbool.h>\nvoid shanlingq2_player_pass(bool);\n")
     (tmp / "audiohw.h").write_text("""
 #include <stdbool.h>
 #include <stdint.h>
@@ -108,6 +109,7 @@ int mock_close(int); /* unistd.h may already be in: declared here */
 #define close mock_close
 #define ioctl mock_ioctl
 #include "firmware/target/hosted/shanling/shanlingq2_codec.c"
+void shanlingq2_player_pass(bool bt) { (void)bt; } /* its own test: test_nowplaying.py */
 #undef pthread_create
 #include <stdlib.h>
 #include <time.h>

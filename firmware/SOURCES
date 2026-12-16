@@ -255,6 +255,7 @@ target/hosted/shanling/power-q2.c
 target/hosted/pcm-alsa.c
 target/hosted/shanling/keytone-q2.c
 target/hosted/shanling/shanlingq2_codec.c
+target/hosted/shanling/shanlingq2_player.c
 #endif
 #endif
 

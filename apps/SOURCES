@@ -98,6 +98,9 @@ gui/scrollbar.c
 gui/splash.c
 gui/statusbar.c
 gui/statusbar-skinned.c
+#if defined(SHANLING_Q2) && !defined(SIMULATOR)
+hosted/shanling/nowplaying.c
+#endif
 #if (CONFIG_PLATFORM&PLATFORM_ANDROID)
 hosted/android/yesno.c
 hosted/android/notification.c

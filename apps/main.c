@@ -397,6 +397,10 @@ static void init_tagcache(void)
 
 #if (CONFIG_PLATFORM & PLATFORM_HOSTED)
 
+#if defined(SHANLING_Q2) && !defined(SIMULATOR)
+#include "hosted/shanling/nowplaying.h"
+#endif
+
 static void init(void)
 {
     system_init();
@@ -463,6 +467,9 @@ static void init(void)
     playlist_init();
     shortcuts_init();
     audio_init();
+#if defined(SHANLING_Q2) && !defined(SIMULATOR)
+    nowplaying_init();
+#endif
     talk_announce_voice_invalid(); /* notify user w/ voice prompt if voice file invalid */
     settings_apply_skins();
 

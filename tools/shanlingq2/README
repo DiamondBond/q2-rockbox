@@ -85,6 +85,22 @@ Pause on Headphone Unplug also applies when the headset leaves while playing
 and comes back (unplugged, then plugged in), when Rockbox started on Bluetooth.
 Rockbox reports playing, paused or stopped to the headset, so that headsets
 which send next and previous only to a playing source (AirPods) do so.
+While Bluetooth is the output Rockbox is also a media player registered with
+bluetoothd (org.bluez.Media1 RegisterPlayer, an org.mpris.MediaPlayer2.Player
+with no controls), which answers a car's AVRCP questions about the track: its
+title (the file's name for an untagged one), artist, album, length and number,
+the play state and the position. The status thread sends a change at its next
+pass, within about half a second: the track when it changes, the state, and the
+position only when it jumps (a seek, or a track taken up part-way), since
+bluetoothd counts it on by itself. A registration lasts as long as the
+connection that made it, which a dbus-send can't give, so this part is libdbus:
+the Q2's own libdbus-1.so.3, its calls declared in shanlingq2_player.c (as
+q2-pod's q2mpris declares them), so the sysroot needs no headers; a sysroot
+made before this needs mksysroot.sh run again. When the DAC takes over the
+connection is closed, which drops the player, as Rockbox's exit does. Q2 Pod's
+own player (q2mpris) stops before Rockbox starts and comes back after it, as a
+car's session shows the player it was bound to at connect. A registration
+bluetoothd refuses (Bluetooth off) waits for its return, with no timed retry.
 Rockbox's volume is its software volume in either case, each output keeping
 its own level (one with none saved yet starts at -60 dB), unless Control
 Device Volume is on. A plugin that does not pass system events on (Doom) stays

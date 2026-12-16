@@ -840,7 +840,7 @@ q2linuxcc () {
  # configure adds gcc-only flags later; clang ignores them, quietly
  GCCOPTS="$GCCOPTS -Wno-unknown-warning-option -Wno-ignored-optimization-argument"
  GCCOPTIMIZE=''
- LDOPTS="-lasound -lpthread -lm -ldl -lrt $LDOPTS"
+ LDOPTS="-lasound -ldbus-1 -lpthread -lm -ldl -lrt $LDOPTS"
  # no crt1.o or static libgcc: target/hosted/shanling/crt-q2.c starts the
  # program, and -lgcc is the Q2's libgcc_s
  GLOBAL_LDOPTS="$GLOBAL_LDOPTS -fuse-ld=lld -no-pie -nostdlib -Wl,-z,defs -lc -l:ld-linux-mipsn8.so.1 -lgcc"

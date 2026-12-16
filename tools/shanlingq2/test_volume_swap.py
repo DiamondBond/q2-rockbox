@@ -24,6 +24,7 @@ assert option.index("else if (action == SYS_OUTPUT_CHANGED && variable == &globa
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     (tmp / "config.h").write_text("")
+    (tmp / "shanlingq2_player.h").write_text("#include <stdbool.h>\nvoid shanlingq2_player_pass(bool);\n")
     (tmp / "audiohw.h").write_text("""
 #include <stdbool.h>
 #include <stdint.h>
@@ -79,6 +80,7 @@ static int mock_pthread_create(pthread_t *t, const pthread_attr_t *attr,
 #define open mock_open
 #define ioctl mock_ioctl
 #include "firmware/target/hosted/shanling/shanlingq2_codec.c"
+void shanlingq2_player_pass(bool bt) { (void)bt; } /* its own test: test_nowplaying.py */
 #undef pthread_create
 #undef open
 #undef ioctl

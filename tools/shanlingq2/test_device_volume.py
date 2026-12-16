@@ -25,6 +25,7 @@ assert "OFFON_SETTING(F_CB_ON_SELECT_ONLY|F_CB_ONLY_IF_CHANGED, device_volume," 
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     (tmp / "config.h").write_text("")
+    (tmp / "shanlingq2_player.h").write_text("#include <stdbool.h>\nvoid shanlingq2_player_pass(bool);\n")
     (tmp / "audiohw.h").write_text("""
 #include <stdbool.h>
 #include <stdint.h>
@@ -103,6 +104,7 @@ static pid_t mock_waitpid(pid_t pid, int *status, int options);
 #define posix_spawn_file_actions_adddup2 mock_adddup2
 #define waitpid mock_waitpid
 #include "firmware/target/hosted/shanling/shanlingq2_codec.c"
+void shanlingq2_player_pass(bool bt) { (void)bt; } /* its own test: test_nowplaying.py */
 #undef pthread_create
 #undef open
 #undef ioctl
