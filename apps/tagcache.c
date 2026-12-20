@@ -37,14 +37,19 @@
  *   |    | | DB Commit (sort,unique,index) |  |         |  |
  *   |    | +-x--------------------------x--+  | Control |  |
  *   |    |   | (R/W)                    | (R) | Thread  |  |
- *   |    |   | +----------------------+ |     |         |  |
- *   |    |   | | TagCache DB Builder  | |     +---------+  |
- *   |    |   | +-x-------------x------+ |                  |
- *   |    |   |   | (R)         | (W)    |                  |
- *   |    |   |   |          +--x--------x---------+        |
+ *   |    |   |   |                      |     |         |  |
+ *   |    |   |   |                      |     +---------+  |
+ *   |    |   |   |          +-----------x---------+        |
  *   |    |   |   |          | Temporary Commit DB |        |
- *   |    |   |   |          +---------------------+        |
- * +-x----x-------x--+                                      |
+ *   |    |   |   |          +--x------------------+        |
+ *   |    |   |   |             |                           |
+ *   |    |   |   |             | (W)                       |
+ *   |    |   | +---------------x------+                    |
+ *   |    |   | | TagCache DB Builder  x====================x DirCache
+ *   |    |   | +-x--------------------+                    | (optional)
+ *   |    |   |   | (R)                                     |
+ *   |    |   |   |                                         |
+ * +------x----------+                                      |
  * | TagCache RAM DB x==\(W) +-----------------+            |
  * +-----------------+   \===x                 |            |
  *   |    |   |   |      (R) |  Ram DB Loader  x============x DirCache
@@ -86,6 +91,9 @@
 #include "debug.h"
 #include "dircache.h"
 #include "errno.h"
+#include "talk.h"
+#include "splash.h"
+#include "language.h"
 
 #ifndef __PCTOOL__
 #include "lang.h"
@@ -618,7 +626,6 @@ static int open_tag_fd(struct tagcache_header *hdr, int tag, bool write)
     {
         logf("%s failed: tag=%d write=%d file= " TAGCACHE_FILE_INDEX,
              __func__, tag, write, tag);
-        tc_stat.ready = false;
         return fd;
     }
 
@@ -627,7 +634,6 @@ static int open_tag_fd(struct tagcache_header *hdr, int tag, bool write)
         hdr->magic != TAGCACHE_MAGIC)
     {
         logf("header error");
-        tc_stat.ready = false;
         close(fd);
         return -2;
     }
@@ -644,7 +650,6 @@ static int open_master_fd(struct master_header *hdr, bool write)
     if (fd < 0)
     {
         logf("master file open failed for R/W");
-        tc_stat.ready = false;
         return fd;
     }
 
@@ -678,14 +683,15 @@ static int open_master_fd(struct master_header *hdr, bool write)
     return fd;
 }
 
-static void remove_files(void)
+static void remove_files(bool reset_ready_state)
 {
     int i;
     char buf[MAX_PATH];
     const int bufsz = sizeof(buf);
     logf("%s", __func__);
 
-    tc_stat.ready = false;
+    if (reset_ready_state)
+        tc_stat.ready_state = TC_READYSTATE_NOTSTARTED;
     tc_stat.ramcache = false;
     tc_stat.econ = false;
     remove_db_file(TAGCACHE_FILE_MASTER);
@@ -738,7 +744,7 @@ static bool update_master_header(void)
     struct master_header myhdr;
     int fd;
 
-    if (!tc_stat.ready)
+    if (tc_stat.ready_state < TC_READYSTATE_READY)
         return false;
 
     if ( (fd = open_master_fd(&myhdr, true)) < 0)
@@ -889,7 +895,7 @@ static long find_entry_disk(const char *filename_raw, bool localfd)
         filename = pathbuf;
 #endif /* APPLICATION */
 
-    if (!tc_stat.ready)
+    if (tc_stat.ready_state < TC_READYSTATE_BUILDING)
         return -2;
 
     fd = filenametag_fd;
@@ -992,7 +998,7 @@ bool tagcache_find_index(struct tagcache_search *tcs, const char *filename)
     /* NOTE: on ret==true you need to call tagcache_search_finish(tcs) yourself */
     int idx_id;
 
-    if (!tc_stat.ready)
+    if (tc_stat.ready_state < TC_READYSTATE_READY)
         return false;
 
     idx_id = find_index(filename);
@@ -1143,6 +1149,12 @@ static bool retrieve(struct tagcache_search *tcs, IF_DIRCACHE(int idx_id,)
 
     if (TAGCACHE_IS_NUMERIC(tag))
         goto failure;
+
+    if (idx->flag & FLAG_DELETED)
+    {
+        logf("entry flagged as deleted");
+        goto failure;
+    }
 
     seek = idx->tag_seek[tag];
     if (seek < 0)
@@ -1337,7 +1349,7 @@ long tagcache_get_numeric(const struct tagcache_search *tcs, int tag)
 {
     struct index_entry idx;
 
-    if (!tc_stat.ready)
+    if (tc_stat.ready_state < TC_READYSTATE_READY)
         return false;
 
     if (!TAGCACHE_IS_NUMERIC(tag))
@@ -1403,7 +1415,7 @@ inline static bool str_contains_oneof(const char *str, char *list)
     logf_clauses("%s %s %s", str, __func__, list);
 	const char *sep;
 	int l, len = strlen(str);
-	
+
 	while (*list)
 	{
 		sep = strchr(list, '|');
@@ -1416,7 +1428,7 @@ inline static bool str_contains_oneof(const char *str, char *list)
 		if (sep) list[l] = '|';
 		list += sep ? l + 1 : l;
 	}
-	
+
 	return false;
 }
 
@@ -1785,7 +1797,7 @@ bool tagcache_search(struct tagcache_search *tcs, int tag)
      * the whole commit, and the caller may be the audio thread. Callers
      * treat false as the database being busy. */
     memset(tcs, 0, sizeof(struct tagcache_search));
-    if (read_lock || tc_stat.commit_step > 0 || !tc_stat.ready)
+    if (read_lock || tc_stat.commit_step > 0 || (tc_stat.ready_state < TC_READYSTATE_READY))
         return false;
 
     tcs->position = sizeof(struct tagcache_header);
@@ -2024,7 +2036,9 @@ static bool get_next(struct tagcache_search *tcs, bool is_numeric, char *buf, lo
     /* Seek stream to the correct position and continue to direct fetch. */
     lseek(tcs->idxfd[tcs->type], tcs->position, SEEK_SET);
 
-    switch (read_tagfile_entry_and_tag(tcs->idxfd[tcs->type], &entry, buf, bufsz))
+    enum e_read_errors rc = read_tagfile_entry_and_tag(tcs->idxfd[tcs->type],
+                                                       &entry, buf, bufsz);
+    switch (rc)
     {
         case e_SUCCESS_LEN_ZERO:
         case e_SUCCESS:
@@ -2049,10 +2063,12 @@ static bool get_next(struct tagcache_search *tcs, bool is_numeric, char *buf, lo
      if filters or clauses are being used).
      */
     tcs->position += sizeof(struct tagfile_entry) + entry.tag_length;
-    str_setlen(buf, entry.tag_length);
 
     tcs->result = buf;
-    tcs->result_len = entry.tag_length + 1;
+    /* delete_entry() blanks a tag that is no longer used by writing '\0'
+     * over its first byte, but keeps its length: report it as empty so
+     * tagcache_get_next() skips it, as the RAM cache path does. */
+    tcs->result_len = (rc == e_SUCCESS_LEN_ZERO) ? 1 : entry.tag_length + 1;
     tcs->idx_id = entry.idx_id;
     tcs->ramresult = false;
 
@@ -2141,7 +2157,7 @@ bool tagcache_fill_tags(struct mp3entry *id3, const char *filename)
     struct index_entry *entry;
     int idx_id;
 
-    if (!tc_stat.ready || !tc_stat.ramcache)
+    if ((tc_stat.ready_state < TC_READYSTATE_READY) || !tc_stat.ramcache)
         return false;
 
     /* Find the corresponding entry in tagcache. */
@@ -2845,7 +2861,7 @@ static bool build_numeric_indices(struct tagcache_header *h, int tmpfd)
                 /* Data has been resurrected. */
                 idx.flag |= FLAG_DIRTYNUM;
             }
-            else if (tc_stat.ready && current_tcmh.commitid > 0)
+            else if ((tc_stat.ready_state >= TC_READYSTATE_BUILDING) && current_tcmh.commitid > 0)
             {
                 idx.tag_seek[tag_commitid] = current_tcmh.commitid;
                 idx.flag |= FLAG_DIRTYNUM;
@@ -2900,7 +2916,7 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
         close(masterfd);
     }
     else
-        remove_files(); /* Just to be sure we are clean. */
+        remove_files(false); /* Just to be sure we are clean. */
 
     /* Open the index file, which contains the tag names. */
     fd = open_tag_fd(&tch, index_type, true);
@@ -2925,6 +2941,18 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
      * tag files. */
     tempbufidx = 0;
     tempbuf_pos = commit_entry_count * sizeof(struct tempbuf_searchidx);
+
+    /* Check that the index, the lookup buffer below and the tag data
+     * (estimated) fit before writing anything to the buffer: with a
+     * big library and little RAM they can reach past its end. */
+    if (tempbuf_pos + lookup_buffer_depth * (long)sizeof(void **) + 8
+        + TAGFILE_ENTRY_AVG_LENGTH * commit_entry_count > (long)tempbuf_size)
+    {
+        logf("Buffer way too small!");
+        if (fd >= 0)
+            close(fd);
+        return 0;
+    }
 
     /* Allocate lookup buffer. The first portion of commit_entry_count
      * contains the new tags in the temporary file and the second
@@ -2955,13 +2983,7 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
 
     /* And calculate the remaining data space used mainly for storing
      * tag data (strings). */
-    tempbuf_left = tempbuf_size - tempbuf_pos - 8;
-    if (tempbuf_left - TAGFILE_ENTRY_AVG_LENGTH * commit_entry_count < 0)
-    {
-        logf("Buffer way too small!");
-        close(fd);
-        return 0;
-    }
+    tempbuf_left = (long)tempbuf_size - tempbuf_pos - 8;
 
     if (fd >= 0)
     {
@@ -3475,6 +3497,7 @@ static bool commit(void)
     size_t size;
 #endif
     logf("committing tagcache");
+    tc_stat.ready_state = TC_READYSTATE_COMMITTING;
 
     while (write_lock)
         sleep(1);
@@ -3516,15 +3539,15 @@ static bool commit(void)
         logf("nothing to commit");
 
     /* Fully initialize existing headers (if any) before going further. */
-    tc_stat.ready = check_all_headers();
+    bool headers_ok = check_all_headers();
 
     /* A scan that found nothing new would rebuild every index and count as
      * a database update, which ages Recently Added a step. Rebuild only when
      * there is no working database to keep, or when deleted songs still wait
      * for the cleanup a commit does. */
-    if (tch.entry_count == 0 && tc_stat.ready && !deleted_tags_pending())
+    if (tch.entry_count == 0 && headers_ok && !deleted_tags_pending())
     {
-        tc_stat.readyvalid = true;
+        tc_stat.ready_state = TC_READYSTATE_READY;
         close(tmpfd);
         remove_db_file(TAGCACHE_FILE_TEMP);
         return true;
@@ -3536,7 +3559,7 @@ static bool commit(void)
 
     /* At first be sure to unload the ramcache! */
 #ifdef HAVE_TC_RAMCACHE
-    tc_stat.ramcache = false;
+    tagcache_unload_ramcache();
 #endif
 
     /* Beyond here, jump to commit_error to undo locks and restore dircache */
@@ -3655,6 +3678,8 @@ static bool commit(void)
         close(masterfd);
 
         logf("tagcache committed");
+
+        /* Updates ready_state internally to either READY or ERR */
         tagcache_commit_finalize();
 
 #if defined(HAVE_TC_RAMCACHE)
@@ -3706,10 +3731,14 @@ commit_error:
     return rc;
 }
 
+/* Updates ready_state internally to either READY or ERR */
 void tagcache_commit_finalize(void)
 {
-    tc_stat.ready = check_all_headers();
-    tc_stat.readyvalid = true;
+    tc_stat.ready_state = TC_READYSTATE_VERIFYING;
+    if (check_all_headers())
+        tc_stat.ready_state = TC_READYSTATE_READY;
+    else
+        tc_stat.ready_state = TC_READYSTATE_ERR;
 }
 
 #if !defined(PLUGIN)
@@ -3719,7 +3748,7 @@ static bool modify_numeric_entry(int masterfd, int idx_id, int tag, long data)
 {
     struct index_entry idx;
 
-    if (!tc_stat.ready)
+    if (tc_stat.ready_state < TC_READYSTATE_READY)
         return false;
 
     if (!TAGCACHE_IS_NUMERIC(tag))
@@ -3733,22 +3762,6 @@ static bool modify_numeric_entry(int masterfd, int idx_id, int tag, long data)
 
     return write_index(masterfd, idx_id, &idx);
 }
-
-#if 0
-bool tagcache_modify_numeric_entry(struct tagcache_search *tcs,
-                                   int tag, long data)
-{
-    struct master_header myhdr;
-
-    if (tcs->masterfd < 0)
-    {
-        if ( (tcs->masterfd = open_master_fd(&myhdr, true)) < 0)
-            return false;
-    }
-
-    return modify_numeric_entry(tcs->masterfd, tcs->idx_id, tag, data);
-}
-#endif
 
 static bool command_queue_is_full(void)
 {
@@ -3873,7 +3886,7 @@ long tagcache_increase_serial(void)
 {
     long old;
 
-    if (!tc_stat.ready)
+    if (tc_stat.ready_state < TC_READYSTATE_READY)
         return -2;
 
     /* No wait for a commit: the audio thread calls this at every track end.
@@ -4080,7 +4093,7 @@ bool tagcache_import_changelog(void)
     char buf[2048];
     const int bufsz = sizeof(buf);
 
-    if (!tc_stat.ready)
+    if (tc_stat.ready_state < TC_READYSTATE_READY)
         return false;
 
     while (read_lock)
@@ -4126,7 +4139,7 @@ bool tagcache_create_changelog(struct tagcache_search *tcs)
     int clfd;
     int i, j;
 
-    if (!tc_stat.ready)
+    if (tc_stat.ready_state < TC_READYSTATE_READY)
         return false;
 
     if (!tagcache_search(tcs, tag_filename))
@@ -4213,12 +4226,6 @@ static bool delete_entry(long idx_id)
 
     logf("delete_entry(): %ld", idx_id);
 
-#ifdef HAVE_TC_RAMCACHE
-    /* At first mark the entry removed from ram cache. */
-    if (tc_stat.ramcache)
-        tcramcache.hdr->indices[idx_id].flag |= FLAG_DELETED;
-#endif
-
     if ( (masterfd = open_master_fd(&myhdr, true) ) < 0)
         return false;
 
@@ -4252,20 +4259,12 @@ static bool delete_entry(long idx_id)
     {
         struct index_entry *idxp;
 
-#ifdef HAVE_TC_RAMCACHE
-        /* Use RAM DB if available for greater speed */
-        if (tc_stat.ramcache)
-            idxp = &tcramcache.hdr->indices[i];
-        else
-#endif
+        if (read_index_entries(masterfd, &idx, 1) != sizeof(struct index_entry))
         {
-            if (read_index_entries(masterfd, &idx, 1) != sizeof(struct index_entry))
-            {
-                logf("delete_entry(): read error #2");
-                goto cleanup;
-            }
-            idxp = &idx;
+            logf("delete_entry(): read error #2");
+            goto cleanup;
         }
+        idxp = &idx;
 
         if (idxp->flag & FLAG_DELETED)
             continue;
@@ -4294,51 +4293,38 @@ static bool delete_entry(long idx_id)
          * That way runtime statistics of moved or altered files can be
          * resurrected.
          */
-#ifdef HAVE_TC_RAMCACHE
-        if (tc_stat.ramcache && tag != tag_filename)
-        {
-            struct tagfile_entry *tfe;
-            int32_t *seek = &tcramcache.hdr->indices[idx_id].tag_seek[tag];
+        struct tagfile_entry tfe;
 
-            /* crc_32 is assumed not to yield (why would it...?) */
-            tfe = (struct tagfile_entry *)&tcramcache.hdr->tags[tag][*seek];
-            *seek = crc_32(tfe->tag_data, strlen(tfe->tag_data), 0xffffffff);
-            myidx.tag_seek[tag] = *seek;
-        }
-        else
-#endif /* HAVE_TC_RAMCACHE */
-        {
-            struct tagfile_entry tfe;
+        /* Open the index file, which contains the tag names. */
+        if ((fd = open_tag_fd(&tch, tag, true)) < 0)
+            goto cleanup;
 
-            /* Open the index file, which contains the tag names. */
-            if ((fd = open_tag_fd(&tch, tag, true)) < 0)
+        /* Skip the header block */
+        lseek(fd, myidx.tag_seek[tag], SEEK_SET);
+
+        switch (read_tagfile_entry_and_tag(fd, &tfe,
+                                            build_idx_buf, build_idx_bufsz))
+        {
+            case e_SUCCESS_LEN_ZERO:
+                logf("deleted_entry(): SUCCESS");
+                /* FALL THROUGH */
+            case e_SUCCESS:
+                    break;
+            case e_ENTRY_SIZEMISMATCH:
+                logf("delete_entry(): read error #3");
                 goto cleanup;
-
-            /* Skip the header block */
-            lseek(fd, myidx.tag_seek[tag], SEEK_SET);
-
-            switch (read_tagfile_entry_and_tag(fd, &tfe,
-                                               build_idx_buf, build_idx_bufsz))
-            {
-                case e_SUCCESS_LEN_ZERO:
-                    logf("deleted_entry(): SUCCESS");
-                    /* FALL THROUGH */
-                case e_SUCCESS:
-                     break;
-                case e_ENTRY_SIZEMISMATCH:
-                    logf("delete_entry(): read error #3");
-                    goto cleanup;
-                case e_TAG_TOOLONG:
-                    logf("too long tag #4");
-                    goto cleanup;
-                case e_TAG_SIZEMISMATCH:
-                    logf("delete_entry(): read error #3");
-                    goto cleanup;
-            }
-
-            myidx.tag_seek[tag] = crc_32(build_idx_buf,
-                                         strlen(build_idx_buf), 0xffffffff);
+            case e_TAG_TOOLONG:
+                logf("too long tag #4");
+                goto cleanup;
+            case e_TAG_SIZEMISMATCH:
+                logf("delete_entry(): read error #3");
+                goto cleanup;
         }
+
+        /* Set tag_seek to a CRC tombstone. Note that FLAG_DELETED will need
+            * to be checked anywhere tag_seek is used! */
+        myidx.tag_seek[tag] = crc_32(build_idx_buf,
+                                        strlen(build_idx_buf), 0xffffffff);
 
         if (in_use[tag])
         {
@@ -4350,16 +4336,6 @@ static bool delete_entry(long idx_id)
             }
             continue;
         }
-
-#ifdef HAVE_TC_RAMCACHE
-        /* Delete from ram. */
-        if (tc_stat.ramcache && tag != tag_filename)
-        {
-            struct tagfile_entry *tagentry =
-                    (struct tagfile_entry *)&tcramcache.hdr->tags[tag][oldseek];
-            str_setlen(tagentry->tag_data, 0);
-        }
-#endif /* HAVE_TC_RAMCACHE */
 
         /* Open the index file, which contains the tag names. */
         if (fd < 0)
@@ -4455,7 +4431,7 @@ static struct buflib_callbacks ops = {
     .shrink_callback = NULL,
 };
 
-static bool allocate_tagcache(void)
+static bool allocate_ramcache(void)
 {
     tc_stat.ramcache_allocated = 0;
     tcramcache.handle = 0;
@@ -4492,6 +4468,22 @@ static bool allocate_tagcache(void)
     logf("tagcache: %d bytes allocated.", tc_stat.ramcache_allocated);
 
     return true;
+}
+
+static void free_ramcache(void)
+{
+    if (tcramcache.handle > 0)
+    {
+        core_free(tcramcache.handle);
+
+        tcramcache.handle = 0;
+        tcramcache.hdr = NULL;
+        tc_stat.ramcache = false;
+        tc_stat.ramcache_used = 0;
+        tc_stat.ramcache_allocated = 0;
+
+        logf("tagcache ram freed");
+    }
 }
 
 #ifdef HAVE_EEPROM_SETTINGS
@@ -4587,7 +4579,7 @@ static bool tagcache_dumpsave(void)
 }
 #endif /* HAVE_EEPROM_SETTINGS */
 
-static bool load_tagcache(void)
+static bool do_load_ramcache(void)
 {
     /* DEBUG: After tagcache commit and dircache rebuild, hdr-sturcture
      * may become corrupt. */
@@ -4712,7 +4704,8 @@ static bool load_tagcache(void)
                     goto failure;
                 }
 
-                if (idx->tag_seek[tag] != pos)
+                /* deleted entries will have a CRC tombstone in tag_seek[] rather than seek offset */
+                if ((idx->tag_seek[tag] != pos) && ((idx->flag & FLAG_DELETED) == 0))
                 {
                     logf("corrupt data structures!:");
                     logf("  tag_seek[%d]=%" PRId32 ":pos=%ld", tag,
@@ -4802,6 +4795,7 @@ static bool load_tagcache(void)
     }
 
     tc_stat.ramcache_used = tc_stat.ramcache_allocated - bytesleft;
+    tc_stat.ramcache = true;
     logf("tagcache loaded into ram!");
     logf("utilization: %d%%", 100*tc_stat.ramcache_used / tc_stat.ramcache_allocated);
 
@@ -4816,7 +4810,8 @@ failure:
 }
 #endif /* HAVE_TC_RAMCACHE */
 
-static bool check_deleted_file_refs(bool auto_update)
+/* Presumed to have ramcache brought down before calling this */
+static bool check_deleted_file_refs(void)
 {
     int fd;
     bool ret = true;
@@ -4826,18 +4821,6 @@ static bool check_deleted_file_refs(bool auto_update)
     struct tagcache_header hdr;
 
     logf("reverse scan...");
-
-#ifdef HAVE_DIRCACHE
-    if (tcramcache.handle > 0)
-        tcrc_buffer_lock();
-    else
-        return false;
-    /* Wait for any in-progress dircache build to complete */
-    dircache_wait();
-#else
-    if (!auto_update)
-        return false;
-#endif
 
     fd = open_tag_fd(&hdr, tag_filename, false); /* open read only*/
 
@@ -4875,35 +4858,24 @@ static bool check_deleted_file_refs(bool auto_update)
         }
 
         int idx_id = tfe.idx_id; /* dircache reference clobbers *tfe */
-#ifdef HAVE_DIRCACHE
-        struct index_entry *idx = &tcramcache.hdr->indices[idx_id];
-        unsigned int searchflag;
-        if (!auto_update)
+
+#if defined(HAVE_DIRCACHE)
+        if (global_settings.dircache)
         {
-            if(idx->flag & FLAG_DIRCACHE) /* already found */
+            /* Wait for any in-progress dircache build to complete */
+            dircache_wait();
+
+            int rc_cache = dircache_search(DCS_STORAGE_PATH, NULL, buf);
+            logf("dircache search returned: %d", rc_cache);
+            if (rc_cache < 0)
             {
-                continue;
+                logf("Entry no longer valid.");
+                logf("-> %s / %" PRId32, buf, tfe.tag_length);
+                delete_entry(idx_id);
             }
-            searchflag = DCS_CACHED_PATH; /* attempt to load cache references */
-        }
-        else /* If auto updating, check storage too */
-        {
-            searchflag = DCS_STORAGE_PATH;
-        }
-
-        int rc_cache = dircache_search(searchflag | DCS_UPDATE_FILEREF,
-                                   &tcrc_dcfrefs[idx_id], buf);
-
-        if (rc_cache > 0)           /* in cache and we have fileref */
-        {
-            idx->flag |= FLAG_DIRCACHE;
-        }
-        else if (rc_cache == 0)     /* not in cache but okay */
-        {;}
-        else if (auto_update && rc_cache == ENOENT)
-#else
-        if (!file_exists(buf))
+        } else
 #endif /* HAVE_DIRCACHE */
+        if (!file_exists(buf))
         {
             logf("Entry no longer valid.");
             logf("-> %s / %" PRId32, buf, tfe.tag_length);
@@ -4918,10 +4890,6 @@ static bool check_deleted_file_refs(bool auto_update)
 
 wend_finished:
 
-#ifdef HAVE_DIRCACHE
-    if (tcramcache.handle > 0)
-        tcrc_buffer_unlock();
-#endif
     close(fd);
     logf("done");
 
@@ -4969,7 +4937,7 @@ static bool search_root_exists(const char *path)
     return false;
 }
 
-#ifdef APPLICATION
+#if defined(APPLICATION) && !defined(HOSTED_USES_STORAGEAPI)
 /*
  * This adds a path to the search roots, possibly during traveling through
  * the filesystem. It only adds if the path is not inside an already existing
@@ -5347,6 +5315,10 @@ commit:
     {
         logf("tagcache built!");
     }
+    else
+    {
+        logf("tagcache commit failed!");
+    }
 #ifdef __PCTOOL__
     free_tempbuf();
 #endif
@@ -5378,21 +5350,33 @@ void tagcache_build(void)
 #endif /* __PCTOOL__ */
 
 #ifdef HAVE_TC_RAMCACHE
+/* Attempt to allocate and load tagcache into ram, if not already in ram.
+ * Checks to make sure we do not double-allocate. */
 static void load_ramcache(void)
 {
+    // attempt to allocate if needed
+    if (!tc_stat.ramcache_allocated)
+        allocate_ramcache();
+
+    // already loaded or not allocated
+    if (!tc_stat.ramcache_allocated || tc_stat.ramcache)
+        return;
+
+    // TODO: I think this check and the above are partially redundant?
+    // not allocated!
     if (!tcramcache.hdr)
         return ;
 
     cpu_boost(true);
 
     /* At first we should load the cache (if exists). */
-    tc_stat.ramcache = load_tagcache();
+    tc_stat.ramcache = do_load_ramcache();
 
     if (!tc_stat.ramcache)
     {
         /* If loading failed, it must indicate some problem with the db
          * so disable it entirely to prevent further issues. */
-        tc_stat.ready = false;
+        tc_stat.ready_state = TC_READYSTATE_ERR;
         tcramcache.hdr = NULL;
         int handle = tcramcache.handle;
         tcramcache.handle = 0;
@@ -5404,9 +5388,7 @@ static void load_ramcache(void)
 
 void tagcache_unload_ramcache(void)
 {
-    tc_stat.ramcache = false;
-    /* Just to make sure there is no statefile present. */
-    // remove_db_file(TAGCACHE_STATEFILE);
+    free_ramcache();
 }
 #endif /* HAVE_TC_RAMCACHE */
 
@@ -5428,6 +5410,7 @@ static void tagcache_thread(void)
 {
     struct queue_event ev;
     bool check_done = false;
+    tc_stat.ready_state = TC_READYSTATE_NOTSTARTED;
     cpu_boost(true);
     /* If the previous cache build/update was interrupted, commit
      * the changes first in foreground. */
@@ -5458,19 +5441,16 @@ static void tagcache_thread(void)
 
     remove_db_file(TAGCACHE_STATEFILE);
 #endif /* HAVE_EEPROM_SETTINGS */
-
-    /* Allocate space for the tagcache if found on disk. */
-    if (global_settings.tagcache_ram && !tc_stat.ramcache)
-        allocate_tagcache();
 #endif /* HAVE_TC_RAMCACHE */
 
     cpu_boost(false);
-    tc_stat.initialized = true;
 
     /* Don't delay bootup with the header check but do it on background. */
-    if (!tc_stat.ready)
+    if (tc_stat.ready_state < TC_READYSTATE_READY)
     {
         sleep(HZ);
+
+        /* Updates ready_state internally to either READY or ERR */
         tagcache_commit_finalize();
     }
 
@@ -5483,51 +5463,69 @@ static void tagcache_thread(void)
         switch (ev.id)
         {
             case Q_IMPORT_CHANGELOG:
+#ifdef HAVE_TC_RAMCACHE
+                free_ramcache();
+#endif
                 tagcache_import_changelog();
+#ifdef HAVE_TC_RAMCACHE
+                if (global_settings.tagcache_ram)
+                {
+                    load_ramcache();
+                }
+#endif
                 break;
 
+            /* Rebuild and Update are identical except for
+             * either removing db files or checking for deleted
+             * entries
+             */
             case Q_REBUILD:
-                remove_files();
-                remove_db_file(TAGCACHE_FILE_TEMP);
-                tagcache_build();
-                check_done = true;
-                break;
-
             case Q_UPDATE:
+#ifdef HAVE_TC_RAMCACHE
+                free_ramcache();
+#endif
+                if (ev.id == Q_REBUILD)
+                {
+                    tc_stat.ready_state = TC_READYSTATE_BUILDING;
+                    remove_files(false);
+                    remove_db_file(TAGCACHE_FILE_TEMP);
+                    check_done = true;
+                }
+                else /* Q_UPDATE */
+                {
+                    tc_stat.ready_state = TC_READYSTATE_UPDATING;
+                    check_deleted_file_refs();
+                }
                 tagcache_build();
 #ifdef HAVE_TC_RAMCACHE
-                load_ramcache();
+                if (global_settings.tagcache_ram)
+                {
+                    load_ramcache();
+                }
 #endif
-                check_deleted_file_refs(true);
-                break ;
+                break;
 
             case Q_START_SCAN:
                 check_done = false;
                 /* fallthrough */
             case SYS_TIMEOUT:
-                if (check_done || !tc_stat.ready)
+                if (check_done || (tc_stat.ready_state < TC_READYSTATE_READY))
                     break ;
 
-#ifdef HAVE_TC_RAMCACHE
-                if (!tc_stat.ramcache && global_settings.tagcache_ram)
-                {
-                    load_ramcache();
-                    if (global_settings.tagcache_ram == TAGCACHE_RAM_ON)
-                        check_deleted_file_refs(global_settings.tagcache_autoupdate);
-                    if (tc_stat.ramcache && global_settings.tagcache_autoupdate)
-                        tagcache_build();
-                }
-                else
-#endif /* HAVE_RC_RAMCACHE */
                 if (global_settings.tagcache_autoupdate)
                 {
+#ifdef HAVE_TC_RAMCACHE
+                    free_ramcache();
+#endif /* HAVE_RC_RAMCACHE */
+                    check_deleted_file_refs();
                     tagcache_build();
-
-                    /* This will be very slow unless dircache is enabled
-                       or target is flash based, but do it anyway for
-                       consistency. */
-                    check_deleted_file_refs(true);
                 }
+#ifdef HAVE_TC_RAMCACHE
+                if (global_settings.tagcache_ram)
+                {
+                    load_ramcache();
+                }
+#endif /* HAVE_RC_RAMCACHE */
 
                 logf("tagcache check done");
 
@@ -5625,16 +5623,22 @@ void tagcache_start_scan(void)
 
 bool tagcache_update(void)
 {
-    if (!tc_stat.ready)
+    if (tc_stat.ready_state < TC_READYSTATE_READY)
         return false;
 
+    /* Ensure splash waits for build to start */
+    tc_stat.ready_state = TC_READYSTATE_NOTSTARTED;
     queue_post(&tagcache_queue, Q_UPDATE, 0);
+    tagcache_splash_build(false, false, true);
     return false;
 }
 
 bool tagcache_rebuild(void)
 {
+    /* Ensure splash waits for build to start */
+    tc_stat.ready_state = TC_READYSTATE_NOTSTARTED;
     queue_post(&tagcache_queue, Q_REBUILD, 0);
+    tagcache_splash_build(false, false, true);
     return false;
 }
 
@@ -5665,11 +5669,14 @@ void tagcache_init(void)
 #else
     /* use default DB path */
     strcpy(tc_stat.db_path, ROCKBOX_DIR);
-    tc_stat.initialized = true;
+    tc_stat.ready_state = TC_READYSTATE_NOTSTARTED;
     allocate_tempbuf();
     commit();
     free_tempbuf();
-    tc_stat.ready = check_all_headers();
+    if (check_all_headers())
+        tc_stat.ready_state = TC_READYSTATE_READY;
+    else
+        tc_stat.ready_state = TC_READYSTATE_ERR;
 #endif
 }
 
@@ -5677,21 +5684,18 @@ void tagcache_init(void)
 void tagcache_reverse_scan(void)
 {
     logf("Checking for deleted files");
-    check_deleted_file_refs(true);
+    check_deleted_file_refs();
 }
 #endif
 
-bool tagcache_is_initialized(void)
-{
-    return tc_stat.initialized;
-}
-bool tagcache_is_fully_initialized(void)
-{
-    return tc_stat.readyvalid;
-}
 bool tagcache_is_usable(void)
 {
-    return tc_stat.initialized && tc_stat.ready;
+    return (tc_stat.ready_state == TC_READYSTATE_READY);
+}
+bool tagcache_is_modifying(void)
+{
+    return ((tc_stat.ready_state > TC_READYSTATE_NOTSTARTED) &&
+            (tc_stat.ready_state < TC_READYSTATE_READY));
 }
 #ifdef HAVE_TC_RAMCACHE
 bool tagcache_is_in_ram(void)
@@ -5707,4 +5711,88 @@ int tagcache_get_max_commit_step(void)
 {
     return (int)(SORTED_TAGS_COUNT)+1;
 }
+
+#ifndef __PCTOOL__
+/* returns true if something has been splashed, false otherwise */
+bool tagcache_splash_build(bool commit_only, bool run_once, bool voice)
+{
+    struct tagcache_stat *stat;
+    static long talked_tick = 0;
+    bool retval = false;
+    if (!run_once)
+    {
+        /* NOTE: Wait for tagcache_ready to be anything other than NOTSTARTED.
+         * If this and a YESNO prompt are on separate threads,
+         * we could blow by this while waiting on user input.
+         * May also cause GUI weirdness if YESNO prompt and rest
+         * of GUI are trying to draw over one another.
+         * (Most relevant to startup of tagcache_thread()) */
+        do
+        {
+            sleep(HZ/4);
+        }
+        while(tc_stat.ready_state == TC_READYSTATE_NOTSTARTED);
+    }
+    logf("tc_stat.ready_state: %d", tc_stat.ready_state);
+    while (tagcache_is_modifying())
+    {
+        stat = tagcache_get_stat();
+        /* Display building progress */
+        if(voice && global_settings.talk_menu &&
+            (talked_tick == 0
+            || TIME_AFTER(current_tick, talked_tick+7*HZ)))
+        {
+            talked_tick = current_tick;
+            if (stat->commit_step > 0)
+            {
+                talk_id(LANG_TAGCACHE_INIT, false);
+                talk_number(stat->commit_step, true);
+                talk_id(VOICE_OF, true);
+                talk_number(tagcache_get_max_commit_step(), true);
+            } else if(stat->processed_entries)
+            {
+                talk_number(stat->processed_entries, false);
+                talk_id(LANG_BUILDING_DATABASE, true);
+            }
+        }
+        if (stat->commit_step > 0)
+        {
+            /* (prevent redundant voicing by splash_progress */
+            bool tmp = global_settings.talk_menu;
+            global_settings.talk_menu = false;
+
+            if (lang_is_rtl())
+            {
+                splash_progress(stat->commit_step,
+                                tagcache_get_max_commit_step(),
+                                "[%d/%d] %s", stat->commit_step,
+                                tagcache_get_max_commit_step(),
+                                str(LANG_TAGCACHE_INIT));
+                retval = true;
+            }
+            else
+            {
+                splash_progress(stat->commit_step,
+                                tagcache_get_max_commit_step(),
+                                "%s [%d/%d]", str(LANG_TAGCACHE_INIT),
+                                stat->commit_step,
+                                tagcache_get_max_commit_step());
+                retval = true;
+            }
+            global_settings.talk_menu = tmp;
+        }
+        else if (!commit_only)
+        {
+            splashf(0, str(LANG_BUILDING_DATABASE),
+                        stat->processed_entries); /* (voiced above) */
+            retval = true;
+        }
+        if (run_once)
+            return retval;
+        else
+            sleep(HZ/4);
+    }
+    return retval;
+}
+#endif /*!defined(__PCTOOL__)*/
 #endif /*!defined(PLUGIN)*/

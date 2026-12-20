@@ -43,6 +43,8 @@
 #include "powermgmt.h"
 #include "usb.h"
 #include "misc.h"
+#include "cuesheet.h"
+#include "wps.h"
 
 #include "tuner.h"
 #if CONFIG_TUNER
@@ -563,11 +565,32 @@ static void iap_thread(void)
  * audio thread, so leave building and sending the notification to
  * iap_periodic(), which owns the TX buffer.
  */
+/* The playlist entry of the track playback announced last. The playlist
+ * moves to the next entry before playback has switched to it, so the
+ * playing track's chapters belong to this entry, which isn't always the
+ * current one. An entry keeps its value when entries are inserted,
+ * removed or reordered around it, unlike its index. Values are only
+ * unique within one playlist, so keep the playlist's creation tick too:
+ * starting the next folder makes a new playlist before playback has
+ * switched to its first track. */
+static unsigned long playing_entry;
+static unsigned long playing_playlist;
+static bool playing_entry_known = false;
+
 static void iap_track_changed(unsigned short id, void *ignored)
 {
+    struct playlist_info *playlist = playlist_get_current();
+    int index = playlist->index;
+
     (void)id;
     (void)ignored;
     device.pb_track_changed = true;
+    playing_entry_known = index >= 0 && index < playlist->amount;
+    if (playing_entry_known)
+    {
+        playing_entry = playlist->indices[index];
+        playing_playlist = playlist->created_tick;
+    }
 }
 
 /* Set up the needed infrastructure: the message queue and message
@@ -1111,6 +1134,159 @@ uint32_t iap_get_trackindex(void)
     return index;
 }
 
+/* The chapter that starts at or before a position in the track, or -1
+ * before the first chapter. Unlike cue_find_current_track(), a position
+ * exactly at a chapter's start is in that chapter, and the cuesheet is
+ * left alone: the WPS uses its current chapter to notice a change.
+ */
+static int chapter_at(const struct cuesheet *cue, unsigned long pos)
+{
+    int chapter = cue->track_count - 1;
+
+    while (chapter >= 0 && cue->tracks[chapter].offset > pos)
+        chapter--;
+    return chapter;
+}
+
+/* Take a snapshot of the playing or paused track's chapters. They come
+ * from its cuesheet, which is a .cue file, a cuesheet embedded in the
+ * file, or the chapters of an MP3 or MP4 file. Returns false when nothing
+ * is playing, the track has none or cuesheet support is off. Also false
+ * while the current playlist entry is not the one playback announced
+ * last: right after a skip, the playlist is already at the new track but
+ * playback still has the old one, so another track's chapters are never
+ * reported. Nothing waits once the track is known, so the fields agree.
+ */
+bool iap_get_chapters(struct iap_chapters *ch)
+{
+    struct playlist_info *playlist = playlist_get_current();
+    struct mp3entry *id3;
+    struct cuesheet *cue;
+    int index;
+
+    ch->cue = NULL;
+    if (!(audio_status() & AUDIO_STATUS_PLAY))
+        return false;
+    id3 = audio_current_track();
+    if (!id3)
+        return false;
+    cue = id3->cuesheet;
+    index = playlist->index;
+    if (!cue || cue->track_count <= 0 || !playing_entry_known ||
+        playlist->created_tick != playing_playlist ||
+        index < 0 || index >= playlist->amount ||
+        playlist->indices[index] != playing_entry)
+        return false;
+
+    ch->cue = cue;
+    ch->elapsed = id3->elapsed;
+    ch->length = id3->length;
+    ch->current = chapter_at(cue, ch->elapsed);
+    /* Before the first chapter starts counts as the first one, as in the
+     * WPS */
+    if (ch->current < 0)
+        ch->current = 0;
+    index -= playlist->first_index;
+    if (index < 0)
+        index += playlist->amount;
+    ch->track = index;
+    return true;
+}
+
+/* Go to the next or previous chapter of the playing track, like the
+ * WPS does for a cuesheet: back in the first seconds of the track goes
+ * to the previous track, later it restarts the current chapter, or goes
+ * to the previous one within a few seconds of the chapter's start.
+ * Returns false when the track has no chapters or the skip leaves the
+ * track: forward from its last chapter or back in its first seconds.
+ * The caller skips tracks then.
+ */
+bool iap_chapter_skip(bool next)
+{
+    struct iap_chapters ch;
+    int chapter;
+
+    if (!iap_get_chapters(&ch))
+        return false;
+    chapter = ch.current;
+    if (next)
+    {
+        if (chapter >= ch.cue->track_count - 1)
+            return false;
+        chapter++;
+    }
+    else
+    {
+        if (ch.elapsed < DEFAULT_SKIP_THRESH)
+            return false;
+        if (chapter > 0 &&
+            ch.elapsed - ch.cue->tracks[chapter].offset < DEFAULT_SKIP_THRESH)
+            chapter--;
+    }
+    audio_pre_ff_rewind();
+    audio_ff_rewind(ch.cue->tracks[chapter].offset);
+    return true;
+}
+
+/* The number of chapters of a track, by its index in play order. Only the
+ * playing track's chapters are known, so any other track has none.
+ */
+int iap_chapter_count(uint32_t index)
+{
+    struct iap_chapters ch;
+
+    if (!iap_get_chapters(&ch) || ch.track != index)
+        return 0;
+    return ch.cue->track_count;
+}
+
+/* The length of a chapter in ms. The last chapter runs to the end of the
+ * track.
+ */
+uint32_t iap_chapter_length(const struct iap_chapters *ch, int chapter)
+{
+    unsigned long start = ch->cue->tracks[chapter].offset;
+    unsigned long end;
+
+    if (chapter + 1 < ch->cue->track_count)
+        end = ch->cue->tracks[chapter + 1].offset;
+    else
+        end = ch->length;
+    return end > start ? end - start : 0;
+}
+
+/* The Display Remote chapter state: the current chapter, the playing
+ * track in *track and the chapter count in *count, from one snapshot.
+ * 0xFFFF and a count of 0 when the playing track has no chapters.
+ */
+uint16_t iap_get_chapter_state(uint32_t *track, uint16_t *count)
+{
+    struct iap_chapters ch;
+
+    if (iap_get_chapters(&ch))
+    {
+        *track = ch.track;
+        *count = ch.cue->track_count;
+        return ch.current;
+    }
+    *track = iap_get_trackindex();
+    *count = 0;
+    return 0xFFFF;
+}
+
+/* Put the Display Remote playing track, chapter count and current
+ * chapter */
+void iap_put_chapter_state(void)
+{
+    uint32_t track;
+    uint16_t count;
+    uint16_t chapter = iap_get_chapter_state(&track, &count);
+
+    IAP_TX_PUT_U32(track);
+    IAP_TX_PUT_U16(count);
+    IAP_TX_PUT_U16(chapter);
+}
+
 /* PlayStatusChangeNotification without extra data */
 static void send_play_status(unsigned char status)
 {
@@ -1601,25 +1777,32 @@ void iap_periodic(void)
         }
     }
 
-    /* Chapter index */
+    /* Chapter index, sent when the track, its chapter or its chapter
+     * count changes. It keeps its own track index: the track index
+     * notification above has already updated device.track_index. */
     if (device.notifications & BIT_N(2))
     {
         uint32_t index;
+        uint16_t count;
+        uint16_t chapter;
 
-        index = iap_get_trackindex();
+        chapter = iap_get_chapter_state(&index, &count);
 
-        if (device.track_index != index)
+        if (device.chapter_track != index || device.chapter_index != chapter ||
+            device.chapter_count != count)
         {
             IAP_TX_INIT(0x03, 0x09);
             IAP_TX_PUT(0x02);
             IAP_TX_PUT_U32(index);
-            IAP_TX_PUT_U16(0);
-            IAP_TX_PUT_U16(0xFFFF);
+            IAP_TX_PUT_U16(count);
+            IAP_TX_PUT_U16(chapter);
             device.changed_notifications |= BIT_N(2);
 
             iap_send_tx();
 
-            device.track_index = index;
+            device.chapter_track = index;
+            device.chapter_index = chapter;
+            device.chapter_count = count;
         }
     }
 

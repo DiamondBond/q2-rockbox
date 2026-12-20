@@ -299,7 +299,7 @@ void fatal_error(int err)
             break;
     }
 
-#if (CONFIG_STORAGE & STORAGE_ATA)
+#if CONFIG_STORAGE_HAS(ATA)
     if (ide_powered())
         ata_sleepnow(); /* Immediately spindown the disk. */
 #endif
@@ -313,7 +313,7 @@ void fatal_error(int err)
     }
 }
 
-#if (CONFIG_STORAGE & STORAGE_ATA)
+#if CONFIG_STORAGE_HAS(ATA)
 extern unsigned short battery_level_disksafe;
 static void battery_trap(void)
 {
@@ -374,7 +374,7 @@ static void battery_trap(void)
     lcd_set_foreground(LCD_WHITE);
     printf("Battery status ok: %d mV            ", vbat);
 }
-#endif /* CONFIG_STORAGE & STORAGE_ATA */
+#endif /* CONFIG_STORAGE_HAS(ATA) */
 #endif /* S5L87XX_DEVELOPMENT_BOOTLOADER */
 
 static int launch_onb(int clkdiv)
@@ -1078,7 +1078,7 @@ void main(void)
 
 #ifndef S5L87XX_DEVELOPMENT_BOOTLOADER
     if (rc == 0) {
-#if (CONFIG_STORAGE & STORAGE_ATA)
+#if CONFIG_STORAGE_HAS(ATA)
         /* Wait until there is enought power to spin-up HDD */
         battery_trap();
 #endif
@@ -1148,7 +1148,7 @@ void main(void)
                 storage_get_info(0, &sinfo);
                 if (sinfo.num_sectors < (1 << 28) || lba48 || btn & BUTTON_LEFT) {
                     printf("Executing OF...");
-#if (CONFIG_STORAGE & STORAGE_ATA)
+#if CONFIG_STORAGE_HAS(ATA)
                     ata_sleepnow();
 #endif
                     rc = kernel_launch_onb();
@@ -1159,7 +1159,7 @@ void main(void)
             }
 #else
             printf("Executing OF...");
-#if (CONFIG_STORAGE & STORAGE_ATA)
+#if CONFIG_STORAGE_HAS(ATA)
             ata_sleepnow();
 #endif
             rc = kernel_launch_onb();
@@ -1181,6 +1181,13 @@ void main(void)
 
     rc = disk_mount_all();
     if (rc <= 0) {
+        struct partinfo pinfo;
+        disk_partinfo(0, &pinfo);
+        if (pinfo.type == PARTITION_TYPE_MACPOD) {
+            printf("MacPod detected\n");
+            fatal_error(ERR_RB);
+        }
+
 #ifdef STORAGE_GET_INFO
         struct storage_info sinfo;
         storage_get_info(0, &sinfo);
@@ -1190,7 +1197,6 @@ void main(void)
         printf("id: '%s' s:%u", sinfo.product, sinfo.sector_size);
 #endif
 #endif
-        struct partinfo pinfo;
         printf("No partition found");
         for (int i = 0 ; i < NUM_VOLUMES ; i++) {
             disk_partinfo(i, &pinfo);

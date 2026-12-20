@@ -30,6 +30,72 @@
 #include "clocking-s5l8702.h"
 #include "usb-designware.h"
 
+#if defined(HAVE_USB_CHARGER_DETECTION) && defined(IPOD_NANO4G)
+#include "pmu-target.h"
+#include "usb-s5l8702.h"
+
+static bool usb_clocks_on;
+static unsigned int usb_attach_generation;
+static int charger_ma;
+/* HPRT bits 11:10 before and after the last settling delay */
+static int charger_line_before = -1, charger_line_after;
+
+/* Invalidated immediately on cable edges, before the USB thread handles them. */
+static void usb_charger_cable_changed(void)
+{
+    usb_attach_generation++;
+    charger_ma = 0;
+}
+
+void usb_dw_target_detect_charger(void)
+{
+    unsigned int generation = usb_attach_generation;
+    unsigned char status, sysctrl;
+    uint32_t before, hprt;
+    bool valid = false;
+    int flags;
+
+    charger_ma = 0;
+    if (!usb_clocks_on || usb_detect() != USB_INSERTED)
+        return;
+
+    before = DWC_HPRT;
+    /* Apple's firmware samples the data lines after a 100 ms settling interval. The
+     * controller remains soft-disconnected, without its device pull-up. */
+    sleep(MAX(1, HZ / 10));
+    hprt = DWC_HPRT;
+    charger_line_before = (before >> 10) & 3;
+    charger_line_after = (hprt >> 10) & 3;
+
+    if (pmu_read_multiple(D1759_REG_STATUSA, 1, &status) == 0 &&
+        pmu_read_multiple(D1759_REG_SYSCTRL, 1, &sysctrl) == 0)
+    {
+        /* Apple's firmware uses input-OK (STATUSA bit 6) while input is suspended,
+         * otherwise VBUS (bit 3). Do not promote on a failed PMU read. */
+        valid = (status & ((sysctrl & 8) ? 0x40 : 0x08)) &&
+                (OPHYSTAT & 0x20) && (DWC_DCTL & SDIS);
+    }
+
+    flags = disable_irq_save();
+    if (generation != usb_attach_generation || usb_detect() != USB_INSERTED)
+        valid = false;
+    if (valid && ((hprt >> 10) & 3) == 3)
+        charger_ma = 500;
+    restore_irq(flags);
+}
+
+int usb_drv_charger_current(void)
+{
+    return usb_clocks_on && usb_detect() == USB_INSERTED ? charger_ma : 0;
+}
+
+bool usb_s5l_charger_lines(int *before, int *after)
+{
+    *before = charger_line_before;
+    *after = charger_line_after;
+    return charger_line_before >= 0;
+}
+#endif
 
 const struct usb_dw_config usb_dw_config =
 {
@@ -79,10 +145,17 @@ void usb_dw_target_enable_clocks()
     OPHYCLK = USB_DW_CLOCK;
     udelay(400);
 #endif
+#ifdef HAVE_USB_CHARGER_DETECTION
+    usb_clocks_on = true;
+#endif
 }
 
 void usb_dw_target_disable_clocks()
 {
+#ifdef HAVE_USB_CHARGER_DETECTION
+    usb_clocks_on = false;
+    charger_ma = 0;
+#endif
 #if (CONFIG_CPU == S5L8702)
     OPHYPWR = 0xf;  /* PHY: Power down */
     udelay(10);
@@ -136,6 +209,9 @@ int usb_detect(void)
 void usb_insert_int(void)
 {
     usb_status = USB_INSERTED;
+#ifdef HAVE_USB_CHARGER_DETECTION
+    usb_charger_cable_changed();
+#endif
 #ifdef USB_STATUS_BY_EVENT
     usb_status_event(USB_INSERTED);
 #endif
@@ -144,6 +220,9 @@ void usb_insert_int(void)
 void usb_remove_int(void)
 {
     usb_status = USB_EXTRACTED;
+#ifdef HAVE_USB_CHARGER_DETECTION
+    usb_charger_cable_changed();
+#endif
 #ifdef USB_STATUS_BY_EVENT
     usb_status_event(USB_EXTRACTED);
 #endif

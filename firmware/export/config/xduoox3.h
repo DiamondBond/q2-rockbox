@@ -125,8 +125,9 @@
 #define CFG_EXTAL 12000000    /* EXT clock: 12 Mhz */
 
 /* define this if the flash memory uses the SecureDigital Memory Card protocol */
-#define CONFIG_STORAGE (STORAGE_SD /* | STORAGE_NAND */)
+#define CONFIG_STORAGE STORAGE(0, SD) /* | STORAGE(1, NAND) */
 
+#define STORAGE_WANTS_ALIGN
 #define HAVE_MULTIDRIVE
 //#define CONFIG_STORAGE_MULTI
 #define NUM_DRIVES 2

@@ -178,6 +178,10 @@ $releasenotes="/wiki/ReleaseNotes400";
         name => 'iPod 6th gen (Classic)',
         status => 3,
     },
+    'irivere150' => {
+        name => 'iriver E150',
+        status => 2,
+    },
     'iriverh10' => {
         name => 'iriver H10 20GB',
         status => 3,
@@ -323,6 +327,21 @@ $releasenotes="/wiki/ReleaseNotes400";
         name => 'Packard Bell Vibe 500',
         status => 3,
     },
+    'zenvision' => {
+        name => 'Creative Zen Vision',
+        status => 1,
+	sim => 1,
+    },
+    'zenvisionm30gb' => {
+        name => 'Creative Zen Vision:M 30GB',
+        status => 2,
+	sim => 1,
+    },
+    'zenvisionm60gb' => {
+        name => 'Creative Zen Vision:M 60GB',
+        status => 1,
+	sim => 1,
+    },
     'mpiohd200' => {
         name => 'MPIO HD200',
         status => 2,
@@ -407,6 +426,7 @@ $releasenotes="/wiki/ReleaseNotes400";
     'creativezen' => {
         name => 'Creative Zen',
         status => 2,
+        manualok => 1 # Remove once status moves to 3,
     },
     'creativezenv' => {
         name => 'Creative Zen V',

@@ -732,6 +732,11 @@ struct eq_band_setting eq_defaults[EQ_NUM_BANDS] = {
     { EQ_FILTER_HIGH_SHELF, 16000, 7, 0 },
 };
 
+#ifndef __PCTOOL__
+#ifdef HAVE_HOTKEY
+static const int tree_hotkey_default = HOTKEY_OFF;
+#endif
+
 static const int wps_context_menu_default =
     HK_CTX_SET(0, HOTKEY_VIEW_PLAYLIST) /* hotkey*/
   | HK_CTX_SET(1, HOTKEY_SHOW_TRACK_INFO)
@@ -741,13 +746,15 @@ static const int wps_context_menu_default =
 #else
   | HK_CTX_SET(3, HOTKEY_DELETE)
 #endif
+#ifdef HAVE_ALBUMART
   | HK_CTX_SET(4, HOTKEY_ALBUMART);
-
-#ifdef HAVE_HOTKEY
-static const int tree_hotkey_default = HOTKEY_OFF;
+#elif defined(HAVE_PITCHCONTROL)
+  | HK_CTX_SET(4, HOTKEY_DELETE);
+#else
+  | HK_CTX_SET(4, HOTKEY_OFF);
 #endif
 
-#ifndef __PCTOOL__
+
 static void eq_load_from_cfg(void *setting, char *value, bool new)
 {
     struct eq_band_setting *eq = setting;
@@ -1801,13 +1808,13 @@ const struct settings_list settings[] = {
                    "talk dir", off_number_spell, NULL, 3,
                    ID2P(LANG_OFF), ID2P(LANG_VOICE_NUMBER),
                    ID2P(LANG_VOICE_SPELL)),
-    OFFON_SETTING(F_TEMPVAR, talk_dir_clip, LANG_VOICE_DIR_TALK, false,
+    OFFON_SETTING(F_TEMPVAR, talk_dir_clip, LANG_VOICE_DIR_TALK, true,
                   "talk dir clip", NULL),
     CHOICE_SETTING(0, talk_file, LANG_VOICE_FILE, 0,
                    "talk file", off_number_spell, NULL, 3,
                    ID2P(LANG_OFF), ID2P(LANG_VOICE_NUMBER),
                    ID2P(LANG_VOICE_SPELL)),
-    OFFON_SETTING(F_TEMPVAR, talk_file_clip, LANG_VOICE_FILE_TALK, false,
+    OFFON_SETTING(F_TEMPVAR, talk_file_clip, LANG_VOICE_FILE_TALK, true,
                   "talk file clip", NULL),
     OFFON_SETTING(F_TEMPVAR, talk_filetype, LANG_VOICE_FILETYPE, false,
                   "talk filetype", NULL),
@@ -2330,8 +2337,6 @@ const struct settings_list settings[] = {
                    "off,on,force", NULL, 3, ID2P(LANG_SET_BOOL_NO),
                    ID2P(LANG_SET_BOOL_YES), ID2P(LANG_FORCE)),
 #endif
-    OFFON_SETTING(F_BANFROMQS,cuesheet,LANG_CUESHEET_ENABLE,false,"cuesheet support",
-                  NULL),
     TABLE_SETTING_LIST(F_TIME_SETTING | F_ALLOW_ARBITRARY_VALS, skip_length,
                   LANG_SKIP_LENGTH, 0, "skip length",
                   "outro,track",
