@@ -744,7 +744,9 @@ static bool update_master_header(void)
     struct master_header myhdr;
     int fd;
 
-    if (tc_stat.ready_state < TC_READYSTATE_READY)
+    /* A commit marks the existing master dirty before rewriting the indexes. */
+    if (tc_stat.ready_state < TC_READYSTATE_READY &&
+        tc_stat.ready_state != TC_READYSTATE_COMMITTING)
         return false;
 
     if ( (fd = open_master_fd(&myhdr, true)) < 0)
@@ -2861,9 +2863,9 @@ static bool build_numeric_indices(struct tagcache_header *h, int tmpfd)
                 /* Data has been resurrected. */
                 idx.flag |= FLAG_DIRTYNUM;
             }
-            else if ((tc_stat.ready_state >= TC_READYSTATE_BUILDING) && current_tcmh.commitid > 0)
+            else if (tcmh.commitid > 0)
             {
-                idx.tag_seek[tag_commitid] = current_tcmh.commitid;
+                idx.tag_seek[tag_commitid] = tcmh.commitid;
                 idx.flag |= FLAG_DIRTYNUM;
             }
 
@@ -3418,7 +3420,9 @@ static bool deleted_tags_pending(void)
     return pending;
 }
 
-#if defined(APPLICATION) && !defined(PLUGIN)
+#if !defined(PLUGIN) && (defined(APPLICATION) || \
+    (defined(SHANLING_Q2) && defined(SIMULATOR) && defined(__linux__)))
+#define HAVE_HOSTED_COMMIT_BUFFER
 /* Without dircache or the RAM cache there is no buffer to borrow at runtime,
  * so the commit waited for the boot. Take one from libc instead, sized for
  * the worst case: an index that runs short fails after the database was
@@ -3477,7 +3481,7 @@ static size_t commit_buffer_need(const struct tagcache_header *tmph)
         return 0;
     return need;
 }
-#endif /* APPLICATION && !PLUGIN */
+#endif /* HAVE_HOSTED_COMMIT_BUFFER */
 
 static bool commit(void)
 {
@@ -3492,7 +3496,7 @@ static bool commit(void)
 #ifdef HAVE_TC_RAMCACHE
     bool ramcache_buffer_stolen = false;
 #endif
-#if defined(APPLICATION) && !defined(PLUGIN)
+#ifdef HAVE_HOSTED_COMMIT_BUFFER
     bool tempbuf_malloced = false;
     size_t size;
 #endif
@@ -3595,7 +3599,7 @@ static bool commit(void)
         tempbuf = rb->plugin_get_audio_buffer(&tempbuf_size);
         tempbuf_size &= ~0x03;
     }
-#elif defined(APPLICATION)
+#elif defined(HAVE_HOSTED_COMMIT_BUFFER)
     if (tempbuf_size == 0 && (size = commit_buffer_need(&tch))
         && (tempbuf = malloc(size)))
     {
@@ -3616,8 +3620,11 @@ static bool commit(void)
     logf("commit %" PRId32 " entries...", tch.entry_count);
 
     /* Mark DB dirty so it will stay disabled if commit fails. */
-    current_tcmh.dirty = true;
-    update_master_header();
+    if (headers_ok)
+    {
+        current_tcmh.dirty = true;
+        update_master_header();
+    }
 
     /* Now create the index files. */
     tc_stat.commit_step = 0;
@@ -3700,7 +3707,7 @@ static bool commit(void)
     } /*!USR_CANCEL*/
 
 commit_error:
-#if defined(APPLICATION) && !defined(PLUGIN)
+#ifdef HAVE_HOSTED_COMMIT_BUFFER
     if (tempbuf_malloced)
     {
         free(tempbuf);
@@ -5346,6 +5353,10 @@ void tagcache_build(void)
     vect[res] = NULL;
 
     do_tagcache_build((const char**)vect);
+    /* An aborted scan or deferred commit must also end the foreground wait.
+     * The previous database may still be usable. */
+    if (tagcache_is_modifying())
+        tagcache_commit_finalize();
 }
 #endif /* __PCTOOL__ */
 
